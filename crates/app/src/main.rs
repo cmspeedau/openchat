@@ -310,6 +310,34 @@ impl OpenChatApp {
             .show(ctx, |ui| {
                 ui.heading("Chats");
                 ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("New").clicked() {
+                        let next_id =
+                            self.conversations.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                        let provider = match self.settings.default_provider.as_str() {
+                            "openai" => ProviderChoice::OpenAICompat,
+                            "opencode" => ProviderChoice::OpenCode,
+                            _ => ProviderChoice::Mock,
+                        };
+                        self.conversations.push(Conversation {
+                            id: next_id,
+                            title: format!("Chat {}", next_id),
+                            preview: "New conversation".into(),
+                            provider,
+                            model_override: String::new(),
+                            base_url_override: String::new(),
+                        });
+                        self.select_conversation(next_id);
+                    }
+                    if ui.button("Delete").clicked() {
+                        if let Some(selected) = self.selected {
+                            self.conversations.retain(|c| c.id != selected);
+                            self.messages.clear();
+                            self.selected = self.conversations.first().map(|c| c.id);
+                            self.save_state();
+                        }
+                    }
+                });
                 ui.add_enabled_ui(!self.pending, |ui| {
                     ScrollArea::vertical().show(ui, |ui| {
                         let selected = self.selected;
