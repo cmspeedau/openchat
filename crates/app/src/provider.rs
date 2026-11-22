@@ -118,6 +118,12 @@ pub struct OpenCodeProvider {
 }
 
 impl OpenCodeProvider {
+    pub fn new(base_url: &str, password: Option<String>) -> Self {
+        Self {
+            client: OpenCodeClient::new(base_url, password),
+        }
+    }
+
     pub fn from_env() -> Option<Self> {
         let base_url = std::env::var("OPENCODE_URL").ok()?;
         if base_url.trim().is_empty() {
