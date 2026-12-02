@@ -112,6 +112,55 @@ impl Provider for OpenAICompatProvider {
     }
 }
 
+/// Qwen (DashScope) provider. DashScope exposes an OpenAI-compatible
+/// chat-completions endpoint, so this is a preset over
+/// `OpenAICompatProvider` rather than its own connector.
+///
+/// Credentials: `DASHSCOPE_API_KEY` (or `QWEN_API_KEY`), with optional
+/// `QWEN_MODEL` (default `qwen-plus`) and `QWEN_BASE_URL` override for
+/// international vs. mainland endpoints.
+pub struct QwenProvider {
+    inner: OpenAICompatProvider,
+}
+
+impl QwenProvider {
+    /// DashScope's OpenAI-compatible endpoint (international).
+    pub const DEFAULT_BASE_URL: &'static str =
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+    /// DashScope's OpenAI-compatible endpoint (mainland China).
+    pub const CN_BASE_URL: &'static str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+
+    pub fn from_env() -> Option<Self> {
+        let api_key = std::env::var("DASHSCOPE_API_KEY")
+            .ok()
+            .or_else(|| std::env::var("QWEN_API_KEY").ok())?;
+        if api_key.trim().is_empty() {
+            return None;
+        }
+        let base_url = std::env::var("QWEN_BASE_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| Self::DEFAULT_BASE_URL.to_string());
+        let model = std::env::var("QWEN_MODEL")
+            .ok()
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| "qwen-plus".to_string());
+        Some(Self {
+            inner: OpenAICompatProvider {
+                base_url: base_url.trim().trim_end_matches('/').to_string(),
+                api_key,
+                model,
+            },
+        })
+    }
+}
+
+impl Provider for QwenProvider {
+    fn stream(&self, messages: &[Message], on_chunk: &mut dyn FnMut(&str)) -> Result<(), String> {
+        self.inner.stream(messages, on_chunk)
+    }
+}
+
 /// OpenCode-backed provider, attaching to a running OpenCode instance.
 pub struct OpenCodeProvider {
     client: OpenCodeClient,
