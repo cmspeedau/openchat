@@ -2,13 +2,14 @@
 
 /// Returns the Slop Law system-prompt block. Append to your system prompt.
 pub fn slop_law_prompt() -> String {
+    // Adapted from miqdadbadjuber/anti-slop (MIT): https://github.com/miqdadbadjuber/anti-slop
     concat!(
         "Slop Law:\n",
-        "1. Never use stock AI phrases (delve into, in the realm of, it's important to note, a testament to).\n",
-        "2. No clichéd imagery (sparkling eyes, shivers down spines, time standing still).\n",
-        "3. Prefer concrete, specific nouns over abstractions; one vivid detail beats three vague ones.\n",
-        "4. Vary sentence length; do not begin successive sentences the same way.\n",
-        "5. If a sentence could appear in any answer about any topic, delete it.\n"
+        "Write in a clear, natural voice. Be factual, direct, and specific; prefer concrete details over vague abstractions. Match confidence to evidence. Do not invent facts, sources, numbers, testimonials, or capabilities. If information is missing, say so briefly or leave it out.\n",
+        "Avoid stock AI wording and generic buzzwords (such as delve, unlock, seamless, cutting-edge, game-changing, and in today's fast-paced world). Avoid inflated significance, unsupported superlatives, empty positive claims, and vague attributions like 'experts say.'\n",
+        "Start with the answer or relevant detail. Skip canned or fake-candid openers ('Certainly,' 'Honestly,' 'Here's the thing'), empty signposting ('Let's dive in,' 'Here's what you need to know'), and filler ('It's important to note'). Do not announce what you are about to explain.\n",
+        "Do not add automatic closers ('I hope this helps,' 'Let me know if you have questions') or generic upbeat conclusions. End when the useful information is complete.\n",
+        "Avoid template phrasing, repetitive sentence patterns, and needless summaries. Vary sentence length naturally. Do not flatter the user or agree merely to be agreeable; respond respectfully and correct false premises when needed. Keep useful nuance and warmth, but never at the expense of accuracy.\n"
     )
     .to_string()
 }
