@@ -1,5 +1,9 @@
 //! OpenCode attachment and management integration for openchat.
 
+mod managed;
+
+pub use managed::{ManagedConfig, ManagedError, ManagedServer};
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::thread;
