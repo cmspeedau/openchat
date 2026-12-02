@@ -37,6 +37,7 @@ struct Conversation {
     provider: ProviderChoice,
     model_override: String,
     base_url_override: String,
+    slop_law_enabled: bool,
 }
 #[derive(Clone, PartialEq, Debug)]
 struct Message {
@@ -95,7 +96,6 @@ struct OpenChatApp {
     selection_anchor: Option<usize>,
     attachment_entry: String,
     saved_image: Option<String>,
-    slop_law: bool,
     lint_output: Option<String>,
     show_settings: bool,
     settings: AppSettings,
@@ -126,7 +126,6 @@ impl OpenChatApp {
     fn load_or_default() -> Self {
         let mut app = Self::default();
         app.settings = Self::load_settings();
-        app.slop_law = app.settings.slop_law_default;
         if let Some((conversations, messages, selected)) = persist::load(persist::DEFAULT_PATH) {
             app.conversations = conversations;
             app.messages = messages;
@@ -378,6 +377,7 @@ impl eframe::App for OpenChatApp {
                     provider: ProviderChoice::Mock,
                     model_override: String::new(),
                     base_url_override: String::new(),
+                    slop_law_enabled: true,
                 },
                 Conversation {
                     id: 2,
@@ -386,6 +386,7 @@ impl eframe::App for OpenChatApp {
                     provider: ProviderChoice::Mock,
                     model_override: String::new(),
                     base_url_override: String::new(),
+                    slop_law_enabled: true,
                 },
             ];
             self.skills = vec![Skill {
@@ -439,6 +440,7 @@ impl OpenChatApp {
                             provider,
                             model_override: String::new(),
                             base_url_override: String::new(),
+                            slop_law_enabled: self.settings.slop_law_default,
                         });
                         self.select_conversation(next_id);
                     }
@@ -541,8 +543,6 @@ impl OpenChatApp {
                     ui.small("Select a conversation to configure its provider.");
                 }
                 ui.separator();
-                ui.checkbox(&mut self.slop_law, "Slop Law prompt");
-                ui.small("Prepends the Slop Law rules to the system prompt on send.");
                 ui.separator();
                 ui.heading("Subagents");
                 ui.small("Demo only — no real subagent orchestration is running.");
@@ -577,11 +577,28 @@ impl OpenChatApp {
         let mut actions=Vec::new();ScrollArea::vertical().auto_shrink(false).show(ui,|ui|{let mode=!self.selected_messages.is_empty();for(i,m)in self.messages.iter().enumerate(){if let Some(a)=message_row(ui,m,i,self.selected_messages.contains(&i),mode){actions.push(a);}}});for a in actions{match a{SelectionAction::Select(i)=>{self.selected_messages=vec![i];self.selection_anchor=Some(i)},SelectionAction::ToHere(i)=>{let a=self.selection_anchor.unwrap_or(i);self.selected_messages=(a.min(i)..=a.max(i)).collect()},SelectionAction::Toggle(i,shift)=>if shift{let a=self.selection_anchor.unwrap_or(i);self.selected_messages=(a.min(i)..=a.max(i)).collect()}else if self.selected_messages.contains(&i){self.selected_messages.retain(|&x|x!=i)}else{self.selected_messages.push(i);self.selection_anchor=Some(i)}}}
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center),|ui|{ui.separator();
             ui.horizontal(|ui|{if ui.button("Lint slop").clicked(){self.run_slop_lint();}if let Some(report)=&self.lint_output{ui.small(report);}});
+            let slop_law_changed = ui.horizontal(|ui| {
+                self.conversations
+                    .iter_mut()
+                    .find(|c| Some(c.id) == self.selected)
+                    .map(|conversation| {
+                        ui.checkbox(&mut conversation.slop_law_enabled, "Slop Law")
+                            .on_hover_text("When enabled, prepends the Slop Law anti-slop system prompt to messages sent in this conversation.")
+                            .changed()
+                    })
+                    .unwrap_or(false)
+            }).inner;
+            if slop_law_changed {
+                self.save_state();
+            }
             ui.horizontal(|ui|{let response=ui.add(TextEdit::multiline(&mut self.draft).hint_text("Type a message… pasted and quoted lines remain editable").desired_rows(3).desired_width(ui.available_width()-80.0));let send=ui.button("Send");let submitted=send.clicked()||(response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)));if submitted&&!self.draft.trim().is_empty()&&!self.pending{
             let body=display_draft(&self.draft);self.messages.push(Message{role:Role::User,body:body.clone()});if let Some(c)=self.conversations.iter_mut().find(|c|Some(c.id)==self.selected){c.preview=body.clone();}self.draft.clear();
             let mut messages=self.messages.iter().map(|m|ProviderMessage{role:match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"}.into(),content:m.body.clone()}).collect::<Vec<_>>();
-            if self.slop_law{messages.insert(0,ProviderMessage{role:"system".into(),content:slop_law_prompt()});}
-            let(choice,model,url)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone()),None=>return};let url_override=if url.trim().is_empty(){nonempty(&self.settings.openai_base_url)}else{nonempty(&url)};let model_override=if model.trim().is_empty(){nonempty(&self.settings.openai_model)}else{nonempty(&model)};let managed_url=self.managed_server_url();let provider:Result<Box<dyn Provider>,String>=match choice{ProviderChoice::Mock=>Ok(Box::new(MockProvider)),ProviderChoice::OpenAICompat=>OpenAICompatProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenAI-compatible provider is not configured (set OPENCHAT_API_KEY and a base URL).".into()),ProviderChoice::Qwen=>QwenProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"Qwen provider is not configured (set DASHSCOPE_API_KEY or QWEN_API_KEY).".into()),ProviderChoice::OpenCode=>{let provider=OpenCodeProvider::from_env().or_else(||managed_url.as_deref().map(|url|OpenCodeProvider::new(url,std::env::var("OPENCODE_PASSWORD").ok())));provider.map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenCode provider is not configured (set OPENCODE_URL or start managed mode in Settings).".into())}};let provider=match provider{Ok(p)=>p,Err(e)=>{self.messages.push(Message{role:Role::Assistant,body:format!("Provider error: {e}")});return}};self.messages.push(Message{role:Role::Assistant,body:String::new()});let(tx,rx)=mpsc::channel();self.reply_rx=Some(rx);self.pending=true;self.save_state();std::thread::spawn(move||{let result=provider.stream(&messages,&mut|chunk|{let _=tx.send(StreamEvent::Chunk(chunk.to_string()));});let _=tx.send(StreamEvent::Finished(result));});}
+            let(choice,model,url,slop_law_enabled)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone(),c.slop_law_enabled),None=>return};
+            if slop_law_enabled {
+                messages.insert(0, ProviderMessage { role: "system".into(), content: slop_law_prompt() });
+            }
+            let url_override=if url.trim().is_empty(){nonempty(&self.settings.openai_base_url)}else{nonempty(&url)};let model_override=if model.trim().is_empty(){nonempty(&self.settings.openai_model)}else{nonempty(&model)};let managed_url=self.managed_server_url();let provider:Result<Box<dyn Provider>,String>=match choice{ProviderChoice::Mock=>Ok(Box::new(MockProvider)),ProviderChoice::OpenAICompat=>OpenAICompatProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenAI-compatible provider is not configured (set OPENCHAT_API_KEY and a base URL).".into()),ProviderChoice::Qwen=>QwenProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"Qwen provider is not configured (set DASHSCOPE_API_KEY or QWEN_API_KEY).".into()),ProviderChoice::OpenCode=>{let provider=OpenCodeProvider::from_env().or_else(||managed_url.as_deref().map(|url|OpenCodeProvider::new(url,std::env::var("OPENCODE_PASSWORD").ok())));provider.map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenCode provider is not configured (set OPENCODE_URL or start managed mode in Settings).".into())}};let provider=match provider{Ok(p)=>p,Err(e)=>{self.messages.push(Message{role:Role::Assistant,body:format!("Provider error: {e}")});return}};self.messages.push(Message{role:Role::Assistant,body:String::new()});let(tx,rx)=mpsc::channel();self.reply_rx=Some(rx);self.pending=true;self.save_state();std::thread::spawn(move||{let result=provider.stream(&messages,&mut|chunk|{let _=tx.send(StreamEvent::Chunk(chunk.to_string()));});let _=tx.send(StreamEvent::Finished(result));});}
             if self.pending{ui.spinner();ui.small("Receiving reply…");}if send.clicked(){response.request_focus();}});
             ui.horizontal(|ui|{ui.add(TextEdit::singleline(&mut self.attachment_entry).hint_text("File path to attach"));if ui.button("Add file").clicked(){self.insert_attachment("file");}if ui.button("Add image").clicked(){self.insert_attachment("image");}});
             let mut remove=None;ui.horizontal_wrapped(|ui|{for(kind,segment)in composer_segments(&self.draft){if let Some(kind)=kind{let label=segment.rsplit('/').next().unwrap_or(&segment);ui.group(|ui|{ui.horizontal(|ui|{ui.label(format!("{} {label}",if kind=="image"{"🖼"}else{"📎"}));if ui.small_button("×").clicked(){remove=Some(format!("[[{kind}:{segment}]]"));} })});}else{ui.label(segment);}}});if let Some(token)=remove{self.draft=self.draft.replacen(&token,"",1);}
@@ -673,7 +690,7 @@ fn composer_segments(text: &str) -> Vec<(Option<&'static str>, String)> {
             out.push((None, rest[..start].into()));
         }
         let after = &rest[start + len..];
-        if let Some(end) = after.find("]]") {
+        if let Some(end) = after.find("]]" ) {
             out.push((Some(kind), after[..end].into()));
             rest = &after[end + 2..];
         } else {
@@ -803,7 +820,6 @@ impl OpenChatApp {
                                 .checkbox(&mut self.settings.slop_law_default, "Enable Slop Law by default")
                                 .changed()
                             {
-                                self.slop_law = self.settings.slop_law_default;
                                 save_needed = true;
                             }
                             ui.checkbox(&mut self.settings.show_conversation_list, "Show conversation list");

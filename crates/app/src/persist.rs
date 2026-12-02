@@ -22,6 +22,7 @@ pub fn save(
             "provider": provider_to_str(c.provider),
             "model_override": c.model_override,
             "base_url_override": c.base_url_override,
+            "slop_law_enabled": c.slop_law_enabled,
         })).collect::<Vec<Value>>(),
         "messages": messages.iter().map(|m| json!({
             "role": role_to_str(m.role),
@@ -62,6 +63,10 @@ pub fn load(path: &str) -> Option<(Vec<Conversation>, Vec<Message>, Option<u64>)
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
+                slop_law_enabled: c
+                    .get("slop_law_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             })
         })
         .collect::<Vec<_>>();
@@ -93,12 +98,14 @@ fn provider_to_str(choice: ProviderChoice) -> &'static str {
     match choice {
         ProviderChoice::Mock => "mock",
         ProviderChoice::OpenAICompat => "openai",
+        ProviderChoice::Qwen => "qwen",
         ProviderChoice::OpenCode => "opencode",
     }
 }
 fn provider_from_str(value: &str) -> ProviderChoice {
     match value {
         "openai" => ProviderChoice::OpenAICompat,
+        "qwen" => ProviderChoice::Qwen,
         "opencode" => ProviderChoice::OpenCode,
         _ => ProviderChoice::Mock,
     }
@@ -131,6 +138,7 @@ mod tests {
             provider: ProviderChoice::OpenAICompat,
             model_override: "m".into(),
             base_url_override: String::new(),
+            slop_law_enabled: false,
         }];
         let messages = vec![Message {
             role: Role::User,
@@ -143,6 +151,7 @@ mod tests {
         let (loaded_convs, loaded_msgs, selected) = load(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded_convs.len(), 1);
         assert_eq!(loaded_convs[0].provider, ProviderChoice::OpenAICompat);
+        assert!(!loaded_convs[0].slop_law_enabled);
         assert_eq!(loaded_msgs, messages);
         assert_eq!(selected, Some(1));
         let _ = std::fs::remove_file(&path);
