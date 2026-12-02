@@ -118,7 +118,9 @@ impl Provider for OpenAICompatProvider {
 ///
 /// Credentials: `DASHSCOPE_API_KEY` (or `QWEN_API_KEY`), with optional
 /// `QWEN_MODEL` (default `qwen-plus`) and `QWEN_BASE_URL` override for
-/// international vs. mainland endpoints.
+/// international vs. mainland endpoints. Per-conversation model and
+/// base-URL overrides take precedence over the environment, matching the
+/// OpenAI-compatible provider's behavior.
 pub struct QwenProvider {
     inner: OpenAICompatProvider,
 }
@@ -131,18 +133,24 @@ impl QwenProvider {
     pub const CN_BASE_URL: &'static str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
 
     pub fn from_env() -> Option<Self> {
+        Self::from_env_with_overrides(None, None)
+    }
+
+    pub fn from_env_with_overrides(base_url: Option<&str>, model: Option<&str>) -> Option<Self> {
         let api_key = std::env::var("DASHSCOPE_API_KEY")
             .ok()
             .or_else(|| std::env::var("QWEN_API_KEY").ok())?;
         if api_key.trim().is_empty() {
             return None;
         }
-        let base_url = std::env::var("QWEN_BASE_URL")
-            .ok()
+        let configured_base = std::env::var("QWEN_BASE_URL").ok();
+        let base_url = base_url
+            .or(configured_base.as_deref())
             .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| Self::DEFAULT_BASE_URL.to_string());
-        let model = std::env::var("QWEN_MODEL")
-            .ok()
+            .unwrap_or(Self::DEFAULT_BASE_URL);
+        let model = model
+            .map(str::to_owned)
+            .or_else(|| std::env::var("QWEN_MODEL").ok())
             .filter(|model| !model.trim().is_empty())
             .unwrap_or_else(|| "qwen-plus".to_string());
         Some(Self {
