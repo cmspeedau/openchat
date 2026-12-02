@@ -23,6 +23,7 @@ pub fn save(
             "model_override": c.model_override,
             "base_url_override": c.base_url_override,
             "slop_law_enabled": c.slop_law_enabled,
+            "ask_user_enabled": c.ask_user_enabled,
         })).collect::<Vec<Value>>(),
         "messages": messages.iter().map(|m| json!({
             "role": role_to_str(m.role),
@@ -67,6 +68,7 @@ pub fn load(path: &str) -> Option<(Vec<Conversation>, Vec<Message>, Option<u64>)
                     .get("slop_law_enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+                ask_user_enabled: c.get("ask_user_enabled").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect::<Vec<_>>();
@@ -139,6 +141,7 @@ mod tests {
             model_override: "m".into(),
             base_url_override: String::new(),
             slop_law_enabled: false,
+            ask_user_enabled: true,
         }];
         let messages = vec![Message {
             role: Role::User,
@@ -152,8 +155,20 @@ mod tests {
         assert_eq!(loaded_convs.len(), 1);
         assert_eq!(loaded_convs[0].provider, ProviderChoice::OpenAICompat);
         assert!(!loaded_convs[0].slop_law_enabled);
+        assert!(loaded_convs[0].ask_user_enabled);
         assert_eq!(loaded_msgs, messages);
         assert_eq!(selected, Some(1));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_conversations_default_ask_user_to_disabled() {
+        let dir = std::env::temp_dir().join("openchat-persist-old-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, r#"{"conversations":[{"id":2,"title":"old","preview":"","provider":"mock"}],"messages":[]}"#).unwrap();
+        let (conversations, _, _) = load(path.to_str().unwrap()).unwrap();
+        assert!(!conversations[0].ask_user_enabled);
+        let _ = std::fs::remove_file(path);
     }
 }

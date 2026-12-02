@@ -38,6 +38,7 @@ struct Conversation {
     model_override: String,
     base_url_override: String,
     slop_law_enabled: bool,
+    ask_user_enabled: bool,
 }
 #[derive(Clone, PartialEq, Debug)]
 struct Message {
@@ -378,6 +379,7 @@ impl eframe::App for OpenChatApp {
                     model_override: String::new(),
                     base_url_override: String::new(),
                     slop_law_enabled: true,
+                    ask_user_enabled: false,
                 },
                 Conversation {
                     id: 2,
@@ -387,6 +389,7 @@ impl eframe::App for OpenChatApp {
                     model_override: String::new(),
                     base_url_override: String::new(),
                     slop_law_enabled: true,
+                    ask_user_enabled: false,
                 },
             ];
             self.skills = vec![Skill {
@@ -441,6 +444,7 @@ impl OpenChatApp {
                             model_override: String::new(),
                             base_url_override: String::new(),
                             slop_law_enabled: self.settings.slop_law_default,
+                            ask_user_enabled: false,
                         });
                         self.select_conversation(next_id);
                     }
@@ -574,7 +578,8 @@ impl OpenChatApp {
         if self.selected.is_none(){ui.vertical_centered(|ui|{ui.add_space(ui.available_height()*0.4);ui.weak("Select a conversation to begin.");});return;}
         if !self.selected_messages.is_empty(){ui.horizontal(|ui|{ui.strong(format!("{} selected",self.selected_messages.len()));if ui.button("Copy as Markdown").clicked(){let md=self.selected_messages.iter().filter_map(|&i|self.messages.get(i)).map(|m|format!("**{}**\n\n{}",role_label(m.role),m.body)).collect::<Vec<_>>().join("\n\n---\n\n");ui.output_mut(|o|o.copied_text=md);}
             if ui.button("Save as image (SVG)").clicked(){let text=self.selected_messages.iter().filter_map(|&i|self.messages.get(i)).map(|m|format!("{}: {}",role_label(m.role),m.body)).collect::<Vec<_>>().join("\n\n");match std::fs::write("openchat-selection.svg",transcript_svg(&text)){Ok(())=>self.saved_image=Some("Saved openchat-selection.svg".into()),Err(e)=>self.saved_image=Some(format!("Could not save image: {e}"))}}if ui.button("Clear").clicked(){self.selected_messages.clear();self.selection_anchor=None;}});if let Some(status)=&self.saved_image{ui.small(status);}}
-        let mut actions=Vec::new();ScrollArea::vertical().auto_shrink(false).show(ui,|ui|{let mode=!self.selected_messages.is_empty();for(i,m)in self.messages.iter().enumerate(){if let Some(a)=message_row(ui,m,i,self.selected_messages.contains(&i),mode){actions.push(a);}}});for a in actions{match a{SelectionAction::Select(i)=>{self.selected_messages=vec![i];self.selection_anchor=Some(i)},SelectionAction::ToHere(i)=>{let a=self.selection_anchor.unwrap_or(i);self.selected_messages=(a.min(i)..=a.max(i)).collect()},SelectionAction::Toggle(i,shift)=>if shift{let a=self.selection_anchor.unwrap_or(i);self.selected_messages=(a.min(i)..=a.max(i)).collect()}else if self.selected_messages.contains(&i){self.selected_messages.retain(|&x|x!=i)}else{self.selected_messages.push(i);self.selection_anchor=Some(i)}}}
+        let mut ask_answer_submitted = false;
+        let mut actions=Vec::new();let mut selected_answer=None;let ask_enabled=self.conversations.iter().find(|c|Some(c.id)==self.selected).map(|c|c.ask_user_enabled).unwrap_or(false);ScrollArea::vertical().auto_shrink(false).show(ui,|ui|{let mode=!self.selected_messages.is_empty();for(i,m)in self.messages.iter().enumerate(){if let Some(a)=message_row_with_asks(ui,m,i,self.selected_messages.contains(&i),mode,ask_enabled,!self.pending, &mut selected_answer){actions.push(a);}}});if let Some(answer)=selected_answer{self.draft=answer;ask_answer_submitted=true;}for a in actions{match a{SelectionAction::Select(i)=>{self.selected_messages=vec![i];self.selection_anchor=Some(i)},SelectionAction::ToHere(i)=>{let a=self.selection_anchor.unwrap_or(i);self.selected_messages=(a.min(i)..=a.max(i)).collect()},SelectionAction::Toggle(i,shift)=>if shift{let a=self.selection_anchor.unwrap_or(i);self.selected_messages=(a.min(i)..=a.max(i)).collect()}else if self.selected_messages.contains(&i){self.selected_messages.retain(|&x|x!=i)}else{self.selected_messages.push(i);self.selection_anchor=Some(i)}}}
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center),|ui|{ui.separator();
             ui.horizontal(|ui|{if ui.button("Lint slop").clicked(){self.run_slop_lint();}if let Some(report)=&self.lint_output{ui.small(report);}});
             let slop_law_changed = ui.horizontal(|ui| {
@@ -591,12 +596,22 @@ impl OpenChatApp {
             if slop_law_changed {
                 self.save_state();
             }
-            ui.horizontal(|ui|{let response=ui.add(TextEdit::multiline(&mut self.draft).hint_text("Type a message… pasted and quoted lines remain editable").desired_rows(3).desired_width(ui.available_width()-80.0));let send=ui.button("Send");let submitted=send.clicked()||(response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)));if submitted&&!self.draft.trim().is_empty()&&!self.pending{
+            let ask_user_changed = ui.horizontal(|ui| {
+                self.conversations.iter_mut().find(|c| Some(c.id) == self.selected)
+                    .map(|conversation| ui.checkbox(&mut conversation.ask_user_enabled, "Ask me")
+                        .on_hover_text("Allow the assistant to ask a clarification using <!-- ask: question? | option A | option B -->.")
+                        .changed()).unwrap_or(false)
+            }).inner;
+            if ask_user_changed { self.save_state(); }
+            ui.horizontal(|ui|{let response=ui.add(TextEdit::multiline(&mut self.draft).hint_text("Type a message… pasted and quoted lines remain editable").desired_rows(3).desired_width(ui.available_width()-80.0));let send=ui.button("Send");let submitted=ask_answer_submitted||send.clicked()||(response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)));if submitted&&!self.draft.trim().is_empty()&&!self.pending{
             let body=display_draft(&self.draft);self.messages.push(Message{role:Role::User,body:body.clone()});if let Some(c)=self.conversations.iter_mut().find(|c|Some(c.id)==self.selected){c.preview=body.clone();}self.draft.clear();
             let mut messages=self.messages.iter().map(|m|ProviderMessage{role:match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"}.into(),content:m.body.clone()}).collect::<Vec<_>>();
-            let(choice,model,url,slop_law_enabled)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone(),c.slop_law_enabled),None=>return};
+            let(choice,model,url,slop_law_enabled,ask_user_enabled)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone(),c.slop_law_enabled,c.ask_user_enabled),None=>return};
             if slop_law_enabled {
                 messages.insert(0, ProviderMessage { role: "system".into(), content: slop_law_prompt() });
+            }
+            if ask_user_enabled {
+                messages.insert(0, ProviderMessage { role: "system".into(), content: ask_user_prompt() });
             }
             let url_override=if url.trim().is_empty(){nonempty(&self.settings.openai_base_url)}else{nonempty(&url)};let model_override=if model.trim().is_empty(){nonempty(&self.settings.openai_model)}else{nonempty(&model)};let managed_url=self.managed_server_url();let provider:Result<Box<dyn Provider>,String>=match choice{ProviderChoice::Mock=>Ok(Box::new(MockProvider)),ProviderChoice::OpenAICompat=>OpenAICompatProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenAI-compatible provider is not configured (set OPENCHAT_API_KEY and a base URL).".into()),ProviderChoice::Qwen=>QwenProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"Qwen provider is not configured (set DASHSCOPE_API_KEY or QWEN_API_KEY).".into()),ProviderChoice::OpenCode=>{let provider=OpenCodeProvider::from_env().or_else(||managed_url.as_deref().map(|url|OpenCodeProvider::new(url,std::env::var("OPENCODE_PASSWORD").ok())));provider.map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenCode provider is not configured (set OPENCODE_URL or start managed mode in Settings).".into())}};let provider=match provider{Ok(p)=>p,Err(e)=>{self.messages.push(Message{role:Role::Assistant,body:format!("Provider error: {e}")});return}};self.messages.push(Message{role:Role::Assistant,body:String::new()});let(tx,rx)=mpsc::channel();self.reply_rx=Some(rx);self.pending=true;self.save_state();std::thread::spawn(move||{let result=provider.stream(&messages,&mut|chunk|{let _=tx.send(StreamEvent::Chunk(chunk.to_string()));});let _=tx.send(StreamEvent::Finished(result));});}
             if self.pending{ui.spinner();ui.small("Receiving reply…");}if send.clicked(){response.request_focus();}});
@@ -621,6 +636,61 @@ fn role_label(r: Role) -> &'static str {
         Role::System => "System",
     }
 }
+#[derive(Debug, PartialEq)]
+struct AskQuestion { question: String, options: Vec<String> }
+
+fn ask_user_prompt() -> String {
+    "Interactive clarification: When you need user input before continuing, emit a single-line HTML comment in exactly this format: <!-- ask: question? | option A | option B | option C -->. Use 2-5 concise options, do not wrap it in a code fence, and do not emit it unless a choice is genuinely needed. Continue only after the user's answer.".into()
+}
+
+fn parse_ask_blocks(text: &str) -> (String, Vec<AskQuestion>) {
+    let mut visible = String::new();
+    let mut questions = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<!-- ask:") {
+        visible.push_str(&rest[..start]);
+        let after = &rest[start + "<!-- ask:".len()..];
+        let Some(end) = after.find("-->") else { return (visible, questions) };
+        let content = &after[..end];
+        let mut parts = content.split('|').map(str::trim);
+        let question = parts.next().unwrap_or_default();
+        let options = parts.map(str::to_string).filter(|o| !o.is_empty()).collect::<Vec<_>>();
+        if !question.is_empty() && !options.is_empty() {
+            questions.push(AskQuestion { question: question.to_string(), options });
+        } else {
+            visible.push_str(&rest[start..start + "<!-- ask:".len() + end + 3]);
+        }
+        rest = &after[end + 3..];
+    }
+    visible.push_str(rest);
+    (visible.trim().to_string(), questions)
+}
+
+fn message_row_with_asks(
+    ui: &mut Ui, m: &Message, index: usize, selected: bool, selection_mode: bool,
+    ask_enabled: bool, answer_enabled: bool, selected_answer: &mut Option<String>,
+) -> Option<SelectionAction> {
+    if m.role != Role::Assistant || !ask_enabled {
+        return message_row(ui, m, index, selected, selection_mode);
+    }
+    let (visible, questions) = parse_ask_blocks(&m.body);
+    let display = Message { role: m.role, body: visible };
+    let action = message_row(ui, &display, index, selected, selection_mode);
+    for ask in questions {
+        ui.group(|ui| {
+            ui.strong(&ask.question);
+            ui.horizontal_wrapped(|ui| {
+                for option in &ask.options {
+                    if ui.add_enabled(answer_enabled, egui::Button::new(option)).clicked() && selected_answer.is_none() {
+                        *selected_answer = Some(format!("Question: {}\nAnswer: {}", ask.question, option));
+                    }
+                }
+            });
+        });
+    }
+    action
+}
+
 fn message_row(
     ui: &mut Ui,
     m: &Message,
@@ -690,7 +760,7 @@ fn composer_segments(text: &str) -> Vec<(Option<&'static str>, String)> {
             out.push((None, rest[..start].into()));
         }
         let after = &rest[start + len..];
-        if let Some(end) = after.find("]]" ) {
+        if let Some(end) = after.find("]]") {
             out.push((Some(kind), after[..end].into()));
             rest = &after[end + 2..];
         } else {
@@ -936,8 +1006,21 @@ impl OpenChatApp {
 impl Drop for OpenChatApp {
     fn drop(&mut self) {
         // ManagedServer's own Drop kills and reaps the opencode process.
-        if let Some(server) = self.managed_server.take() {
+        if let Some(mut server) = self.managed_server.take() {
             let _ = server.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiple_and_incomplete_ask_blocks() {
+        let (visible, asks) = parse_ask_blocks("Before <!-- ask: Pick? | A | B --> middle <!-- ask: Next? | C");
+        assert_eq!(visible, "Before  middle");
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].options, vec!["A", "B"]);
     }
 }
