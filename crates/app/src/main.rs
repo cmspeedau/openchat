@@ -8,10 +8,10 @@ use eframe::egui::{self, ScrollArea, SidePanel, TextEdit, Ui};
 use openchat_opencode::{ManagedConfig, ManagedServer, OpenCodeClient};
 use openchat_slop::{prompt::slop_law_prompt, SlopLint, SlopLintConfig};
 use provider::{
-    Message as ProviderMessage, MockProvider, OpenAICompatProvider, OpenCodeProvider,
-    Provider, QwenProvider,
+    Message as ProviderMessage, MockProvider, OpenAICompatProvider, OpenCodeProvider, Provider,
+    QwenProvider,
 };
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 fn main() -> eframe::Result<()> {
@@ -104,6 +104,9 @@ struct OpenChatApp {
     opencode_limits: String,
     opencode_status: String,
     managed_server: Option<ManagedServer>,
+    managed_operation: Option<ManagedOperation>,
+    managed_rx: Option<Receiver<ManagedEvent>>,
+    usage_rx: Option<Receiver<String>>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 enum ProviderChoice {
@@ -116,6 +119,19 @@ enum ProviderChoice {
 enum StreamEvent {
     Chunk(String),
     Finished(Result<(), String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManagedOperation {
+    Starting,
+    Stopping,
+    Restarting,
+}
+
+enum ManagedEvent {
+    Started(Result<ManagedServer, String>),
+    Stopped(Result<(), String>),
+    Restarted(Result<ManagedServer, String>),
 }
 #[derive(Clone, Copy)]
 enum SelectionAction {
@@ -197,99 +213,161 @@ impl OpenChatApp {
             .as_ref()
             .map(|server| server.base_url().to_string())
     }
+    fn managed_is_busy(&self) -> bool {
+        self.managed_operation.is_some()
+    }
+
+    fn begin_managed_operation(&mut self, operation: ManagedOperation) -> Sender<ManagedEvent> {
+        let (tx, rx) = mpsc::channel();
+        self.managed_rx = Some(rx);
+        self.managed_operation = Some(operation);
+        self.opencode_status = match operation {
+            ManagedOperation::Starting => "Starting managed OpenCode…".into(),
+            ManagedOperation::Stopping => "Stopping managed OpenCode…".into(),
+            ManagedOperation::Restarting => "Restarting managed OpenCode…".into(),
+        };
+        tx
+    }
+
     fn start_managed_server(&mut self) {
-        if self.managed_server.is_some() {
-            self.opencode_status = "Managed OpenCode is already running.".into();
+        if self.managed_server.is_some() || self.managed_is_busy() {
             return;
         }
-        self.opencode_status = "Starting managed OpenCode…".into();
-        match ManagedServer::start(ManagedConfig::default()) {
-            Ok(server) => {
-                self.managed_server = Some(server);
-                self.opencode_status = format!("Running at {}", self.managed_server_url().unwrap_or_default());
-            }
-            Err(error) => {
-                self.opencode_status = format!("Failed to start OpenCode: {error}");
-            }
-        }
+        let tx = self.begin_managed_operation(ManagedOperation::Starting);
+        std::thread::spawn(move || {
+            let result = ManagedServer::start(ManagedConfig::default())
+                .map_err(|error| error.to_string());
+            let _ = tx.send(ManagedEvent::Started(result));
+        });
     }
+
     fn stop_managed_server(&mut self) {
-        if let Some(server) = self.managed_server.take() {
-            match server.stop() {
-                Ok(()) => self.opencode_status = "Managed OpenCode stopped.".into(),
-                Err(error) => {
-                    self.opencode_status = format!("OpenCode stopped with error: {error}")
-                }
-            }
-        } else {
-            self.opencode_status = "Managed OpenCode is not running.".into();
-        }
-    }
-    fn restart_managed_server(&mut self) {
-        if self.managed_server.is_none() {
-            self.opencode_status = "Managed OpenCode is not running.".into();
+        if self.managed_is_busy() {
             return;
         }
-        match ManagedServer::start(ManagedConfig::default()) {
-            Ok(new_server) => {
-                if let Some(mut old) = self.managed_server.take() {
-                    let _ = old.stop();
+        let Some(server) = self.managed_server.take() else {
+            self.opencode_status = "Managed OpenCode stopped.".into();
+            return;
+        };
+        let tx = self.begin_managed_operation(ManagedOperation::Stopping);
+        std::thread::spawn(move || {
+            let _ = tx.send(ManagedEvent::Stopped(server.stop().map_err(|error| error.to_string())));
+        });
+    }
+
+    fn restart_managed_server(&mut self) {
+        if self.managed_is_busy() {
+            return;
+        }
+        let Some(old_server) = self.managed_server.take() else {
+            self.opencode_status = "Managed OpenCode is not running.".into();
+            return;
+        };
+        let tx = self.begin_managed_operation(ManagedOperation::Restarting);
+        std::thread::spawn(move || {
+            let result = match ManagedServer::start(ManagedConfig::default()) {
+                Ok(new_server) => {
+                    let _ = old_server.stop();
+                    Ok(new_server)
                 }
-                self.managed_server = Some(new_server);
-                self.opencode_status = format!("Restarted at {}", self.managed_server_url().unwrap_or_default());
-            }
-            Err(error) => {
-                self.managed_server = None;
-                self.opencode_status = format!("Restart failed: {error}");
+                Err(error) => {
+                    let _ = old_server.stop();
+                    Err(error.to_string())
+                }
+            };
+            let _ = tx.send(ManagedEvent::Restarted(result));
+        });
+    }
+
+    fn poll_managed_events(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.managed_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
+        for event in events {
+            self.managed_operation = None;
+            self.managed_rx = None;
+            match event {
+                ManagedEvent::Started(Ok(server)) => {
+                    self.opencode_status = format!("Running at {}", server.base_url());
+                    self.managed_server = Some(server);
+                }
+                ManagedEvent::Started(Err(error)) => {
+                    self.opencode_status = format!("Failed to start OpenCode: {error}");
+                }
+                ManagedEvent::Stopped(Ok(())) => {
+                    self.opencode_status = "Managed OpenCode stopped.".into();
+                }
+                ManagedEvent::Stopped(Err(error)) => {
+                    self.opencode_status = format!("OpenCode stopped with error: {error}");
+                }
+                ManagedEvent::Restarted(Ok(server)) => {
+                    self.opencode_status = format!("Running at {}", server.base_url());
+                    self.managed_server = Some(server);
+                }
+                ManagedEvent::Restarted(Err(error)) => {
+                    self.opencode_status = format!("Restart failed: {error}");
+                }
+            }
+        }
+        if disconnected && self.managed_is_busy() {
+            self.managed_operation = None;
+            self.managed_rx = None;
+            self.opencode_status = "Managed OpenCode operation failed unexpectedly.".into();
+        }
     }
+
     fn refresh_opencode_usage(&mut self) {
+        if self.usage_rx.is_some() {
+            return;
+        }
         let client = if let Some(server) = &self.managed_server {
-            Some((server.client().clone(), server.base_url().to_string()))
+            Some(server.client().clone())
         } else {
             std::env::var("OPENCODE_URL")
                 .ok()
                 .filter(|url| !url.trim().is_empty())
-                .map(|url| {
-                    (
-                        OpenCodeClient::new(&url, std::env::var("OPENCODE_PASSWORD").ok()),
-                        url,
-                    )
-                })
+                .map(|url| OpenCodeClient::new(&url, std::env::var("OPENCODE_PASSWORD").ok()))
         };
-        let Some((client, _url)) = client else {
+        let Some(client) = client else {
             self.opencode_limits = "No OpenCode server available (start managed mode or set OPENCODE_URL).".into();
             return;
         };
-        match client.usage_limits() {
-            Ok(limits) => {
-                let mut text = String::new();
-                if let Some(go) = limits.go {
-                    text.push_str(&format!(
-                        "Go rolling: {:.0}% (limited: {})\n",
-                        go.rolling.percent, go.rolling.limited
-                    ));
-                    text.push_str(&format!(
-                        "Go weekly: {:.0}% (limited: {})\n",
-                        go.weekly.percent, go.weekly.limited
-                    ));
-                    text.push_str(&format!(
-                        "Go monthly: {:.0}% (limited: {})",
-                        go.monthly.percent, go.monthly.limited
-                    ));
-                } else {
-                    text = "No usage limits returned.".into();
+        let (tx, rx) = mpsc::channel();
+        self.usage_rx = Some(rx);
+        self.opencode_limits = "Loading OpenCode usage limits…".into();
+        std::thread::spawn(move || {
+            let result = match client.usage_limits() {
+                Ok(limits) => {
+                    let mut text = String::new();
+                    if let Some(go) = limits.go {
+                        text.push_str(&format!("Go rolling: {:.0}% (limited: {})\n", go.rolling.percent, go.rolling.limited));
+                        text.push_str(&format!("Go weekly: {:.0}% (limited: {})\n", go.weekly.percent, go.weekly.limited));
+                        text.push_str(&format!("Go monthly: {:.0}% (limited: {})", go.monthly.percent, go.monthly.limited));
+                    } else {
+                        text = "No usage limits returned.".into();
+                    }
+                    if let Ok(models) = client.free_models() {
+                        text.push_str(&format!("\nFree models: {}", models.len()));
+                    }
+                    text
                 }
-                self.opencode_limits = text;
-            }
-            Err(error) => self.opencode_limits = format!("Error: {error}"),
-        }
-        if let Ok(models) = client.free_models() {
-            self.opencode_limits
-                .push_str(&format!("\nFree models: {}", models.len()));
-        }
+                Err(error) => format!("Error: {error}"),
+            };
+            let _ = tx.send(result);
+        });
     }
+
     fn qwen_configured(&self) -> bool {
         let has_key = ["DASHSCOPE_API_KEY", "QWEN_API_KEY"]
             .iter()
@@ -303,6 +381,23 @@ impl OpenChatApp {
 }
 impl eframe::App for OpenChatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_managed_events();
+        let mut usage_done = None;
+        let mut usage_disconnected = false;
+        if let Some(rx) = &self.usage_rx {
+            match rx.try_recv() {
+                Ok(result) => usage_done = Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => usage_disconnected = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(result) = usage_done {
+            self.opencode_limits = result;
+            self.usage_rx = None;
+        } else if usage_disconnected {
+            self.opencode_limits = "Usage request failed unexpectedly.".into();
+            self.usage_rx = None;
+        }
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = &self.reply_rx {
@@ -412,10 +507,11 @@ impl eframe::App for OpenChatApp {
             self.skills_panel(ctx);
         }
         self.chat_panel(ctx);
-        if self.pending {
+        if self.pending || self.managed_is_busy() || self.usage_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
 impl OpenChatApp {
@@ -760,7 +856,7 @@ fn composer_segments(text: &str) -> Vec<(Option<&'static str>, String)> {
             out.push((None, rest[..start].into()));
         }
         let after = &rest[start + len..];
-        if let Some(end) = after.find("]]") {
+        if let Some(end) = after.find("]]" ) {
             out.push((Some(kind), after[..end].into()));
             rest = &after[end + 2..];
         } else {
@@ -933,50 +1029,46 @@ impl OpenChatApp {
                             ui.small("yourself and expose via OPENCODE_URL.");
                             ui.separator();
                             let running = self.managed_server.is_some();
+                            let busy = self.managed_is_busy();
                             ui.strong("Managed OpenCode server");
                             ui.small("Launch, supervise and health-check OpenCode automatically.");
-                            let mut desired = running;
-                            if ui
-                                .add(egui::Checkbox::new(&mut desired, "Run managed server"))
-                                .changed()
-                            {
-                                if desired && !running {
-                                    self.start_managed_server();
-                                } else if !desired && running {
-                                    self.stop_managed_server();
-                                }
+                            let mut desired = running || self.managed_operation == Some(ManagedOperation::Starting);
+                            let toggle = ui.add_enabled(!busy, egui::Checkbox::new(&mut desired, "Run managed server"));
+                            if toggle.changed() {
+                                if desired { self.start_managed_server(); } else { self.stop_managed_server(); }
                             }
                             ui.horizontal(|ui| {
-                                if running {
-                                    ui.colored_label(egui::Color32::LIGHT_GREEN, "●");
-                                    ui.label(if self.opencode_status.is_empty() {
-                                        "Running".to_string()
-                                    } else {
-                                        self.opencode_status.clone()
-                                    });
+                                let (icon, color, default_status) = if busy {
+                                    ("◌", egui::Color32::YELLOW, match self.managed_operation {
+                                        Some(ManagedOperation::Starting) => "Starting…",
+                                        Some(ManagedOperation::Stopping) => "Stopping…",
+                                        Some(ManagedOperation::Restarting) => "Restarting…",
+                                        None => "Working…",
+                                    })
+                                } else if running {
+                                    ("●", egui::Color32::LIGHT_GREEN, "Running")
+                                } else if self.opencode_status.starts_with("Failed") || self.opencode_status.starts_with("Restart failed") || self.opencode_status.starts_with("OpenCode stopped with error") {
+                                    ("●", egui::Color32::LIGHT_RED, "Error")
                                 } else {
-                                    ui.colored_label(egui::Color32::GRAY, "○");
-                                    ui.label(if self.opencode_status.is_empty() {
-                                        "Stopped".to_string()
-                                    } else {
-                                        self.opencode_status.clone()
-                                    });
-                                }
+                                    ("○", egui::Color32::GRAY, "Stopped")
+                                };
+                                ui.colored_label(color, icon);
+                                ui.label(if self.opencode_status.is_empty() { default_status.to_string() } else { self.opencode_status.clone() });
                             });
                             if let Some(url) = self.managed_server_url() {
-                                ui.monospace(&url);
+                                ui.monospace(&url).on_hover_text("Local URL for the managed OpenCode server");
                             }
                             ui.horizontal(|ui| {
-                                if ui.button("Restart").clicked() {
+                                if ui.add_enabled(running && !busy, egui::Button::new("Restart")).on_hover_text("Restart the managed server without blocking the interface").clicked() {
                                     self.restart_managed_server();
                                 }
-                                if ui.button("Stop").clicked() {
+                                if ui.add_enabled(running && !busy, egui::Button::new("Stop")).on_hover_text("Stop the managed server").clicked() {
                                     self.stop_managed_server();
                                 }
                             });
                             ui.separator();
                             ui.strong("Usage");
-                            if ui.button("Refresh OpenCode usage limits").clicked() {
+                            if ui.add_enabled(self.usage_rx.is_none(), egui::Button::new("Refresh OpenCode usage limits")).on_hover_text("Fetch usage information in the background").clicked() {
                                 self.refresh_opencode_usage();
                             }
                             if !self.opencode_limits.is_empty() {
@@ -1006,8 +1098,10 @@ impl OpenChatApp {
 impl Drop for OpenChatApp {
     fn drop(&mut self) {
         // ManagedServer's own Drop kills and reaps the opencode process.
-        if let Some(mut server) = self.managed_server.take() {
-            let _ = server.stop();
+        if let Some(server) = self.managed_server.take() {
+            std::thread::spawn(move || {
+                let _ = server.stop();
+            });
         }
     }
 }
