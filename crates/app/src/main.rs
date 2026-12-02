@@ -5,7 +5,7 @@ mod subagents;
 mod theme;
 
 use eframe::egui::{self, ScrollArea, SidePanel, TextEdit, Ui};
-use openchat_opencode::OpenCodeClient;
+use openchat_opencode::{ManagedConfig, ManagedServer, OpenCodeClient};
 use openchat_slop::{prompt::slop_law_prompt, SlopLint, SlopLintConfig};
 use provider::{
     Message as ProviderMessage, MockProvider, OpenAICompatProvider, OpenCodeProvider, Provider,
@@ -100,8 +100,8 @@ struct OpenChatApp {
     settings: AppSettings,
     settings_selected: usize,
     opencode_limits: String,
-    managed_opencode_url: Option<String>,
-    opencode_process: Option<std::process::Child>,
+    opencode_status: String,
+    managed_server: Option<ManagedServer>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 enum ProviderChoice {
@@ -189,6 +189,103 @@ impl OpenChatApp {
         } else {
             report
         });
+    }
+    fn managed_server_url(&self) -> Option<String> {
+        self.managed_server
+            .as_ref()
+            .map(|server| server.base_url().to_string())
+    }
+    fn start_managed_server(&mut self) {
+        if self.managed_server.is_some() {
+            self.opencode_status = "Managed OpenCode is already running.".into();
+            return;
+        }
+        self.opencode_status = "Starting managed OpenCode…".into();
+        match ManagedServer::start(ManagedConfig::default()) {
+            Ok(server) => {
+                self.opencode_status = format!("Running at {}", server.base_url());
+            }
+            Err(error) => {
+                self.opencode_status = format!("Failed to start OpenCode: {error}");
+            }
+        }
+    }
+    fn stop_managed_server(&mut self) {
+        if let Some(server) = self.managed_server.take() {
+            match server.stop() {
+                Ok(()) => self.opencode_status = "Managed OpenCode stopped.".into(),
+                Err(error) => {
+                    self.opencode_status = format!("OpenCode stopped with error: {error}")
+                }
+            }
+        } else {
+            self.opencode_status = "Managed OpenCode is not running.".into();
+        }
+    }
+    fn restart_managed_server(&mut self) {
+        if self.managed_server.is_none() {
+            self.opencode_status = "Managed OpenCode is not running.".into();
+            return;
+        }
+        match ManagedServer::start(ManagedConfig::default()) {
+            Ok(new_server) => {
+                if let Some(mut old) = self.managed_server.take() {
+                    let _ = old.stop();
+                }
+                self.managed_server = Some(new_server);
+                self.opencode_status = format!("Restarted at {}", self.managed_server_url().unwrap_or_default());
+            }
+            Err(error) => {
+                self.managed_server = None;
+                self.opencode_status = format!("Restart failed: {error}");
+            }
+        }
+    }
+    fn refresh_opencode_usage(&mut self) {
+        let client = if let Some(server) = &self.managed_server {
+            Some((server.client().clone(), server.base_url().to_string()))
+        } else {
+            std::env::var("OPENCODE_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty())
+                .map(|url| {
+                    (
+                        OpenCodeClient::new(&url, std::env::var("OPENCODE_PASSWORD").ok()),
+                        url,
+                    )
+                })
+        };
+        let Some((client, _url)) = client else {
+            self.opencode_limits = "No OpenCode server available (start managed mode or set OPENCODE_URL).".into();
+            return;
+        };
+        match client.usage_limits() {
+            Ok(limits) => {
+                let mut text = String::new();
+                if let Some(go) = limits.go {
+                    text.push_str(&format!(
+                        "Go rolling: {:.0}% (limited: {})\n",
+                        go.rolling.percent, go.rolling.limited
+                    ));
+                    text.push_str(&format!(
+                        "Go weekly: {:.0}% (limited: {})\n",
+                        go.weekly.percent, go.weekly.limited
+                    ));
+                    text.push_str(&format!(
+                        "Go monthly: {:.0}% (limited: {})",
+                        go.monthly.percent, go.monthly.limited
+                    ));
+                } else {
+                    text = "No usage limits returned.".into();
+                }
+                self.opencode_limits = text;
+            }
+            Err(error) => self.opencode_limits = format!("Error: {error}"),
+        }
+        if let Ok(models) = client.free_models() {
+            self.opencode_limits
+                .push_str(&format!("\nFree models: {}", models.len()));
+        }
     }
 }
 impl eframe::App for OpenChatApp {
@@ -397,15 +494,16 @@ impl OpenChatApp {
                             "Set OPENCHAT_API_KEY and OPENCHAT_BASE_URL, or enter a URL override.",
                         );
                     }
-                    let opencode_configured = std::env::var("OPENCODE_URL")
-                        .map(|u| !u.trim().is_empty())
-                        .unwrap_or(false);
+                    let opencode_configured = self.managed_server.is_some()
+                        || std::env::var("OPENCODE_URL")
+                            .map(|u| !u.trim().is_empty())
+                            .unwrap_or(false);
                     ui.add_enabled_ui(opencode_configured, |ui| {
                         ui.radio_value(&mut c.provider, ProviderChoice::OpenCode, "OpenCode");
                     });
                     if !opencode_configured {
                         ui.small(
-                            "Set OPENCODE_URL (and optional OPENCODE_PASSWORD) to use OpenCode.",
+                            "Start managed OpenCode in Settings → OpenCode, or set OPENCODE_URL.",
                         );
                     }
                     ui.label("Model override (optional)");
@@ -462,7 +560,7 @@ impl OpenChatApp {
             let body=display_draft(&self.draft);self.messages.push(Message{role:Role::User,body:body.clone()});if let Some(c)=self.conversations.iter_mut().find(|c|Some(c.id)==self.selected){c.preview=body.clone();}self.draft.clear();
             let mut messages=self.messages.iter().map(|m|ProviderMessage{role:match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"}.into(),content:m.body.clone()}).collect::<Vec<_>>();
             if self.slop_law{messages.insert(0,ProviderMessage{role:"system".into(),content:slop_law_prompt()});}
-            let(choice,model,url)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone()),None=>return};let url_override=if url.trim().is_empty(){nonempty(&self.settings.openai_base_url)}else{nonempty(&url)};let model_override=if model.trim().is_empty(){nonempty(&self.settings.openai_model)}else{nonempty(&model)};let provider:Result<Box<dyn Provider>,String>=match choice{ProviderChoice::Mock=>Ok(Box::new(MockProvider)),ProviderChoice::OpenAICompat=>OpenAICompatProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenAI-compatible provider is not configured (set OPENCHAT_API_KEY and a base URL).".into()),ProviderChoice::OpenCode=>{let provider=OpenCodeProvider::from_env().or_else(||self.managed_opencode_url.as_deref().map(|url|OpenCodeProvider::new(url,std::env::var("OPENCODE_PASSWORD").ok())));provider.map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenCode provider is not configured (set OPENCODE_URL or start managed mode).".into())}};let provider=match provider{Ok(p)=>p,Err(e)=>{self.messages.push(Message{role:Role::Assistant,body:format!("Provider error: {e}")});return}};self.messages.push(Message{role:Role::Assistant,body:String::new()});let(tx,rx)=mpsc::channel();self.reply_rx=Some(rx);self.pending=true;self.save_state();std::thread::spawn(move||{let result=provider.stream(&messages,&mut|chunk|{let _=tx.send(StreamEvent::Chunk(chunk.to_string()));});let _=tx.send(StreamEvent::Finished(result));});}
+            let(choice,model,url)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone()),None=>return};let url_override=if url.trim().is_empty(){nonempty(&self.settings.openai_base_url)}else{nonempty(&url)};let model_override=if model.trim().is_empty(){nonempty(&self.settings.openai_model)}else{nonempty(&model)};let managed_url=self.managed_server_url();let provider:Result<Box<dyn Provider>,String>=match choice{ProviderChoice::Mock=>Ok(Box::new(MockProvider)),ProviderChoice::OpenAICompat=>OpenAICompatProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenAI-compatible provider is not configured (set OPENCHAT_API_KEY and a base URL).".into()),ProviderChoice::OpenCode=>{let provider=OpenCodeProvider::from_env().or_else(||managed_url.as_deref().map(|url|OpenCodeProvider::new(url,std::env::var("OPENCODE_PASSWORD").ok())));provider.map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenCode provider is not configured (set OPENCODE_URL or start managed mode in Settings).".into())}};let provider=match provider{Ok(p)=>p,Err(e)=>{self.messages.push(Message{role:Role::Assistant,body:format!("Provider error: {e}")});return}};self.messages.push(Message{role:Role::Assistant,body:String::new()});let(tx,rx)=mpsc::channel();self.reply_rx=Some(rx);self.pending=true;self.save_state();std::thread::spawn(move||{let result=provider.stream(&messages,&mut|chunk|{let _=tx.send(StreamEvent::Chunk(chunk.to_string()));});let _=tx.send(StreamEvent::Finished(result));});}
             if self.pending{ui.spinner();ui.small("Receiving reply…");}if send.clicked(){response.request_focus();}});
             ui.horizontal(|ui|{ui.add(TextEdit::singleline(&mut self.attachment_entry).hint_text("File path to attach"));if ui.button("Add file").clicked(){self.insert_attachment("file");}if ui.button("Add image").clicked(){self.insert_attachment("image");}});
             let mut remove=None;ui.horizontal_wrapped(|ui|{for(kind,segment)in composer_segments(&self.draft){if let Some(kind)=kind{let label=segment.rsplit('/').next().unwrap_or(&segment);ui.group(|ui|{ui.horizontal(|ui|{ui.label(format!("{} {label}",if kind=="image"{"🖼"}else{"📎"}));if ui.small_button("×").clicked(){remove=Some(format!("[[{kind}:{segment}]]"));} })});}else{ui.label(segment);}}});if let Some(token)=remove{self.draft=self.draft.replacen(&token,"",1);}
@@ -603,7 +701,7 @@ impl OpenChatApp {
         egui::Window::new("Settings")
             .open(&mut open)
             .resizable(true)
-            .default_width(520.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -614,6 +712,7 @@ impl OpenChatApp {
                             "Chat",
                             "Sessions",
                             "Shortcuts",
+                            "OpenCode",
                             "About",
                         ]
                         .iter()
@@ -652,7 +751,7 @@ impl OpenChatApp {
                         2 => {
                             ui.heading("Providers");
                             ui.label("OpenAI-compatible: OPENCHAT_API_KEY, OPENCHAT_BASE_URL, OPENCHAT_MODEL");
-                            ui.label("OpenCode: OPENCODE_URL, OPENCODE_PASSWORD");
+                            ui.label("OpenCode: managed mode (below) or OPENCODE_URL, OPENCODE_PASSWORD");
                             ui.small("Environment variables are read at runtime.");
                             ui.separator();
                             ui.label("Global OpenAI base URL override");
@@ -673,84 +772,6 @@ impl OpenChatApp {
                                 });
                             if ui.button("Save provider settings").clicked() {
                                 save_needed = true;
-                            }
-                            if ui.button("Start managed OpenCode").clicked() {
-                                if self.opencode_process.is_none() {
-                                    match std::process::Command::new("opencode")
-                                        .args(["serve", "--hostname", "127.0.0.1", "--port", "4096"])
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        .spawn()
-                                    {
-                                        Ok(child) => {
-                                            self.opencode_process = Some(child);
-                                            self.managed_opencode_url =
-                                                Some("http://127.0.0.1:4096".into());
-                                            self.opencode_limits =
-                                                "Managed OpenCode started on http://127.0.0.1:4096".into();
-                                        }
-                                        Err(error) => {
-                                            self.opencode_limits =
-                                                format!("Failed to start OpenCode: {error}");
-                                        }
-                                    }
-                                } else {
-                                    self.opencode_limits = "Managed OpenCode is already running.".into();
-                                }
-                            }
-                            if ui.button("Stop managed OpenCode").clicked() {
-                                if let Some(mut child) = self.opencode_process.take() {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                }
-                                self.managed_opencode_url = None;
-                                self.opencode_limits = "Managed OpenCode stopped.".into();
-                            }
-                            if ui.button("Refresh OpenCode usage limits").clicked() {
-                                if let Ok(url) = std::env::var("OPENCODE_URL") {
-                                    if !url.trim().is_empty() {
-                                        let password = std::env::var("OPENCODE_PASSWORD").ok();
-                                        let client = OpenCodeClient::new(&url, password);
-                                        match client.usage_limits() {
-                                            Ok(limits) => {
-                                                let mut text = String::new();
-                                                if let Some(go) = limits.go {
-                                                    text.push_str(&format!(
-                                                        "Go rolling: {:.0}% (limited: {})\n",
-                                                        go.rolling.percent, go.rolling.limited
-                                                    ));
-                                                    text.push_str(&format!(
-                                                        "Go weekly: {:.0}% (limited: {})\n",
-                                                        go.weekly.percent, go.weekly.limited
-                                                    ));
-                                                    text.push_str(&format!(
-                                                        "Go monthly: {:.0}% (limited: {})",
-                                                        go.monthly.percent, go.monthly.limited
-                                                    ));
-                                                } else {
-                                                    text = "No usage limits returned.".into();
-                                                }
-                                                self.opencode_limits = text;
-                                            }
-                                            Err(error) => self.opencode_limits = format!("Error: {error}"),
-                                        }
-                                        if let Ok(models) = client.free_models() {
-                                            self.opencode_limits.push_str(&format!(
-                                                "\nFree models: {}",
-                                                models.len()
-                                            ));
-                                        }
-                                    } else {
-                                        self.opencode_limits = "OPENCODE_URL is not set.".into();
-                                    }
-                                } else {
-                                    self.opencode_limits = "OPENCODE_URL is not set.".into();
-                                }
-                            }
-                            if !self.opencode_limits.is_empty() {
-                                ui.separator();
-                                ui.label("OpenCode status:");
-                                ui.monospace(&self.opencode_limits);
                             }
                         }
                         3 => {
@@ -797,6 +818,66 @@ impl OpenChatApp {
                             ui.label("Ctrl/Cmd+K: (reserved)");
                         }
                         6 => {
+                            ui.heading("OpenCode");
+                            ui.small("Managed mode launches and supervises a local `opencode serve`");
+                            ui.small("process for you. Attach mode connects to a server you start");
+                            ui.small("yourself and expose via OPENCODE_URL.");
+                            ui.separator();
+                            let running = self.managed_server.is_some();
+                            ui.strong("Managed OpenCode server");
+                            ui.small("Launch, supervise and health-check OpenCode automatically.");
+                            let mut desired = running;
+                            if ui
+                                .add(egui::Checkbox::new(&mut desired, "Run managed server"))
+                                .changed()
+                            {
+                                if desired && !running {
+                                    self.start_managed_server();
+                                } else if !desired && running {
+                                    self.stop_managed_server();
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if running {
+                                    ui.colored_label(egui::Color32::LIGHT_GREEN, "●");
+                                    ui.label(if self.opencode_status.is_empty() {
+                                        "Running".to_string()
+                                    } else {
+                                        self.opencode_status.clone()
+                                    });
+                                } else {
+                                    ui.colored_label(egui::Color32::GRAY, "○");
+                                    ui.label(if self.opencode_status.is_empty() {
+                                        "Stopped".to_string()
+                                    } else {
+                                        self.opencode_status.clone()
+                                    });
+                                }
+                            });
+                            if let Some(url) = self.managed_server_url() {
+                                ui.monospace(&url);
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Restart").clicked() {
+                                    self.restart_managed_server();
+                                }
+                                if ui.button("Stop").clicked() {
+                                    self.stop_managed_server();
+                                }
+                            });
+                            ui.separator();
+                            ui.strong("Usage");
+                            if ui.button("Refresh OpenCode usage limits").clicked() {
+                                self.refresh_opencode_usage();
+                            }
+                            if !self.opencode_limits.is_empty() {
+                                ui.monospace(&self.opencode_limits);
+                            }
+                            ui.separator();
+                            ui.small("Attach mode environment variables:");
+                            ui.monospace("OPENCODE_URL, OPENCODE_PASSWORD");
+                        }
+                        7 => {
                             ui.heading("About");
                             ui.label("openchat");
                             ui.label("Rust + egui desktop client");
@@ -815,9 +896,9 @@ impl OpenChatApp {
 
 impl Drop for OpenChatApp {
     fn drop(&mut self) {
-        if let Some(mut child) = self.opencode_process.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // ManagedServer's own Drop kills and reaps the opencode process.
+        if let Some(server) = self.managed_server.take() {
+            let _ = server.stop();
         }
     }
 }
