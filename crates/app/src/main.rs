@@ -8,7 +8,8 @@ use eframe::egui::{self, ScrollArea, SidePanel, TextEdit, Ui};
 use openchat_opencode::{ManagedConfig, ManagedServer, OpenCodeClient};
 use openchat_slop::{prompt::slop_law_prompt, SlopLint, SlopLintConfig};
 use provider::{
-    Message as ProviderMessage, MockProvider, OpenAICompatProvider, OpenCodeProvider, Provider,
+    Message as ProviderMessage, MockProvider, OpenAICompatProvider, OpenCodeProvider,
+    Provider, QwenProvider,
 };
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
@@ -108,6 +109,7 @@ enum ProviderChoice {
     #[default]
     Mock,
     OpenAICompat,
+    Qwen,
     OpenCode,
 }
 enum StreamEvent {
@@ -203,7 +205,8 @@ impl OpenChatApp {
         self.opencode_status = "Starting managed OpenCode…".into();
         match ManagedServer::start(ManagedConfig::default()) {
             Ok(server) => {
-                self.opencode_status = format!("Running at {}", server.base_url());
+                self.managed_server = Some(server);
+                self.opencode_status = format!("Running at {}", self.managed_server_url().unwrap_or_default());
             }
             Err(error) => {
                 self.opencode_status = format!("Failed to start OpenCode: {error}");
@@ -286,6 +289,16 @@ impl OpenChatApp {
             self.opencode_limits
                 .push_str(&format!("\nFree models: {}", models.len()));
         }
+    }
+    fn qwen_configured(&self) -> bool {
+        let has_key = ["DASHSCOPE_API_KEY", "QWEN_API_KEY"]
+            .iter()
+            .any(|name| {
+                std::env::var(name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+            });
+        has_key
     }
 }
 impl eframe::App for OpenChatApp {
@@ -415,6 +428,7 @@ impl OpenChatApp {
                             self.conversations.iter().map(|c| c.id).max().unwrap_or(0) + 1;
                         let provider = match self.settings.default_provider.as_str() {
                             "openai" => ProviderChoice::OpenAICompat,
+                            "qwen" => ProviderChoice::Qwen,
                             "opencode" => ProviderChoice::OpenCode,
                             _ => ProviderChoice::Mock,
                         };
@@ -494,6 +508,13 @@ impl OpenChatApp {
                             "Set OPENCHAT_API_KEY and OPENCHAT_BASE_URL, or enter a URL override.",
                         );
                     }
+                    let qwen_configured = self.qwen_configured();
+                    ui.add_enabled_ui(qwen_configured, |ui| {
+                        ui.radio_value(&mut c.provider, ProviderChoice::Qwen, "Qwen (DashScope)");
+                    });
+                    if !qwen_configured {
+                        ui.small("Set DASHSCOPE_API_KEY (or QWEN_API_KEY) to enable Qwen.");
+                    }
                     let opencode_configured = self.managed_server.is_some()
                         || std::env::var("OPENCODE_URL")
                             .map(|u| !u.trim().is_empty())
@@ -509,7 +530,7 @@ impl OpenChatApp {
                     ui.label("Model override (optional)");
                     ui.add(
                         TextEdit::singleline(&mut c.model_override)
-                            .hint_text("Use OPENCHAT_MODEL default"),
+                            .hint_text("Use OPENCHAT_MODEL / QWEN_MODEL default"),
                     );
                     ui.label("Base URL override (optional)");
                     ui.add(
@@ -560,7 +581,7 @@ impl OpenChatApp {
             let body=display_draft(&self.draft);self.messages.push(Message{role:Role::User,body:body.clone()});if let Some(c)=self.conversations.iter_mut().find(|c|Some(c.id)==self.selected){c.preview=body.clone();}self.draft.clear();
             let mut messages=self.messages.iter().map(|m|ProviderMessage{role:match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"}.into(),content:m.body.clone()}).collect::<Vec<_>>();
             if self.slop_law{messages.insert(0,ProviderMessage{role:"system".into(),content:slop_law_prompt()});}
-            let(choice,model,url)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone()),None=>return};let url_override=if url.trim().is_empty(){nonempty(&self.settings.openai_base_url)}else{nonempty(&url)};let model_override=if model.trim().is_empty(){nonempty(&self.settings.openai_model)}else{nonempty(&model)};let managed_url=self.managed_server_url();let provider:Result<Box<dyn Provider>,String>=match choice{ProviderChoice::Mock=>Ok(Box::new(MockProvider)),ProviderChoice::OpenAICompat=>OpenAICompatProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenAI-compatible provider is not configured (set OPENCHAT_API_KEY and a base URL).".into()),ProviderChoice::OpenCode=>{let provider=OpenCodeProvider::from_env().or_else(||managed_url.as_deref().map(|url|OpenCodeProvider::new(url,std::env::var("OPENCODE_PASSWORD").ok())));provider.map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenCode provider is not configured (set OPENCODE_URL or start managed mode in Settings).".into())}};let provider=match provider{Ok(p)=>p,Err(e)=>{self.messages.push(Message{role:Role::Assistant,body:format!("Provider error: {e}")});return}};self.messages.push(Message{role:Role::Assistant,body:String::new()});let(tx,rx)=mpsc::channel();self.reply_rx=Some(rx);self.pending=true;self.save_state();std::thread::spawn(move||{let result=provider.stream(&messages,&mut|chunk|{let _=tx.send(StreamEvent::Chunk(chunk.to_string()));});let _=tx.send(StreamEvent::Finished(result));});}
+            let(choice,model,url)=match self.conversations.iter().find(|c|Some(c.id)==self.selected){Some(c)=>(c.provider,c.model_override.clone(),c.base_url_override.clone()),None=>return};let url_override=if url.trim().is_empty(){nonempty(&self.settings.openai_base_url)}else{nonempty(&url)};let model_override=if model.trim().is_empty(){nonempty(&self.settings.openai_model)}else{nonempty(&model)};let managed_url=self.managed_server_url();let provider:Result<Box<dyn Provider>,String>=match choice{ProviderChoice::Mock=>Ok(Box::new(MockProvider)),ProviderChoice::OpenAICompat=>OpenAICompatProvider::from_env_with_overrides(url_override,model_override).map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenAI-compatible provider is not configured (set OPENCHAT_API_KEY and a base URL).".into()),ProviderChoice::Qwen=>QwenProvider::from_env().map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"Qwen provider is not configured (set DASHSCOPE_API_KEY or QWEN_API_KEY).".into()),ProviderChoice::OpenCode=>{let provider=OpenCodeProvider::from_env().or_else(||managed_url.as_deref().map(|url|OpenCodeProvider::new(url,std::env::var("OPENCODE_PASSWORD").ok())));provider.map(|p|Box::new(p)as Box<dyn Provider>).ok_or_else(||"OpenCode provider is not configured (set OPENCODE_URL or start managed mode in Settings).".into())}};let provider=match provider{Ok(p)=>p,Err(e)=>{self.messages.push(Message{role:Role::Assistant,body:format!("Provider error: {e}")});return}};self.messages.push(Message{role:Role::Assistant,body:String::new()});let(tx,rx)=mpsc::channel();self.reply_rx=Some(rx);self.pending=true;self.save_state();std::thread::spawn(move||{let result=provider.stream(&messages,&mut|chunk|{let _=tx.send(StreamEvent::Chunk(chunk.to_string()));});let _=tx.send(StreamEvent::Finished(result));});}
             if self.pending{ui.spinner();ui.small("Receiving reply…");}if send.clicked(){response.request_focus();}});
             ui.horizontal(|ui|{ui.add(TextEdit::singleline(&mut self.attachment_entry).hint_text("File path to attach"));if ui.button("Add file").clicked(){self.insert_attachment("file");}if ui.button("Add image").clicked(){self.insert_attachment("image");}});
             let mut remove=None;ui.horizontal_wrapped(|ui|{for(kind,segment)in composer_segments(&self.draft){if let Some(kind)=kind{let label=segment.rsplit('/').next().unwrap_or(&segment);ui.group(|ui|{ui.horizontal(|ui|{ui.label(format!("{} {label}",if kind=="image"{"🖼"}else{"📎"}));if ui.small_button("×").clicked(){remove=Some(format!("[[{kind}:{segment}]]"));} })});}else{ui.label(segment);}}});if let Some(token)=remove{self.draft=self.draft.replacen(&token,"",1);}
@@ -751,6 +772,8 @@ impl OpenChatApp {
                         2 => {
                             ui.heading("Providers");
                             ui.label("OpenAI-compatible: OPENCHAT_API_KEY, OPENCHAT_BASE_URL, OPENCHAT_MODEL");
+                            ui.label("Qwen (DashScope): DASHSCOPE_API_KEY or QWEN_API_KEY,");
+                            ui.label("  optional QWEN_MODEL (default qwen-plus), QWEN_BASE_URL");
                             ui.label("OpenCode: managed mode (below) or OPENCODE_URL, OPENCODE_PASSWORD");
                             ui.small("Environment variables are read at runtime.");
                             ui.separator();
@@ -762,7 +785,7 @@ impl OpenChatApp {
                             egui::ComboBox::from_label("")
                                 .selected_text(&self.settings.default_provider)
                                 .show_ui(ui, |ui| {
-                                    for value in ["mock", "openai", "opencode"] {
+                                    for value in ["mock", "openai", "qwen", "opencode"] {
                                         ui.selectable_value(
                                             &mut self.settings.default_provider,
                                             value.to_string(),
