@@ -23,7 +23,7 @@ Install the stable Rust toolchain, then run `cargo run -p openchat-app`. On Linu
 
 ## Acknowledgements
 
-The settings and layout design is inspired by [OpenChamber](https://github.com/openchamber/openchamber) (MIT licensed); its UI patterns were used as a design reference.
+The settings and layout design is inspired by [OpenChamber](https://github.com/openchamber/openchamber) (MIT licensed); its UI patterns were used as a design reference. The Slop Law chat rules are adapted from [miqdadbadjuber/anti-slop](https://github.com/miqdadbadjuber/anti-slop) (MIT licensed).
 
 ## License
 
